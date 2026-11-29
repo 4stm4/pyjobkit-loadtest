@@ -16,7 +16,7 @@ from app import (
     stop_tasks,
 )
 from logger_cfg import configure_logging, logger
-from memory_db import get_redis, _debug_incrby_count, _debug_incrby_total
+from memory_db import get_redis
 
 configure_logging()
 
@@ -25,17 +25,29 @@ current_dir = Path(__file__).parent
 templates_dir = current_dir / "templates"
 templates = Jinja2Templates(directory=str(templates_dir))
 
-async def get_redis_counter() -> int:
-    """Получаем счётчик из Redis для проверки"""
+def _hash_via() -> str:
+    via = "hashlib"
     try:
-        dsn = os.getenv('DSN', '')
-        if not dsn.startswith('redis://'):
-            return -1  # Redis не используется
-        redis = await get_redis()
-        val = await redis.get("pyjobkit:processed")
-        return int(val) if val else 0
-    except:
-        return -1
+        from sha256_native import available
+
+        if available():
+            via = "ARM SHA256H"
+    except Exception:
+        pass
+    return via
+
+
+def _queue_label() -> str:
+    backend = getattr(engine, "backend", None)
+    name = type(backend).__name__ if backend is not None else ""
+    if name == "RingBackend":
+        return "packed ring"
+    if name in {"CreditBackend", "FastQueueBackend"}:
+        return "shared memory"
+    if name:
+        return name
+    return "in-process"
+
 
 # Глобальные переменные для benchmark
 benchmark_task = None
@@ -83,76 +95,99 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="pyjobkit Load Test Dashboard", lifespan=lifespan)
 
+def _dashboard_ctx(
+    *,
+    rate: int,
+    concurrency: int,
+    processes: int,
+    extra: dict,
+) -> dict:
+    ctx = {
+        "current_rps": 0,
+        "avg_rps": 0,
+        "total_processed": 0,
+        "queue_length": 0,
+        "rps_history": [],
+        "cpu_history": [],
+        "ram_history": [],
+        "rps_per_minute": [],
+        "cpu_per_minute": [],
+        "ram_per_minute": [],
+        "current_cpu": 0,
+        "current_ram": 0,
+        "uptime_minutes": 0,
+        "stalled": False,
+        "error_events": 0,
+        "last_error": None,
+        "enqueue_rate": rate,
+        "concurrency": concurrency,
+        "processes": processes,
+        "hash_iterations": int(os.getenv("HASH_ITERATIONS", "10")),
+        "hash_via": _hash_via(),
+        "queue_label": _queue_label(),
+        "current_mhs": 0.0,
+        "avg_mhs": 0.0,
+    }
+    ctx.update(extra)
+    return ctx
+
+
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    rate, concurrency, _processes = load_settings()
+    rate, concurrency, processes = load_settings()
     try:
-        queue_length = max(metrics.enqueued - metrics.processed, 0)
+        backend = getattr(engine, "backend", None)
+        if backend is not None and hasattr(backend, "qsize"):
+            queue_length = int(backend.qsize())
+        else:
+            queue_length = max(metrics.enqueued - metrics.processed, 0)
         runtime_s = time.time() - metrics.start_time
         stalled = runtime_s > 5 and metrics.processed == 0
-        
-        # Получаем счётчик Redis для проверки
-        redis_counter = await get_redis_counter()
-        
-        # Debug: получаем счётчики INCRBY (импорт в начале файла)
-        import memory_db
-        debug_incrby_count = memory_db._debug_incrby_count
-        debug_incrby_total = memory_db._debug_incrby_total
-        
+        rps_history = list(metrics.rps_history)
+        current_rps = rps_history[-1] if rps_history else 0
+        avg_rps = sum(rps_history) / len(rps_history) if rps_history else 0
+        iters = int(os.getenv("HASH_ITERATIONS", "10"))
         return templates.TemplateResponse(
             request,
             "index.html",
-            {
-                "current_rps": metrics.rps_history[-1] if metrics.rps_history else 0,
-                "avg_rps": sum(metrics.rps_history) / len(metrics.rps_history)
-                if metrics.rps_history
-                else 0,
-                "total_processed": metrics.processed,
-                "redis_counter": redis_counter,
-                "debug_incrby_count": debug_incrby_count,
-                "debug_incrby_total": debug_incrby_total,
-                "queue_length": queue_length,
-                "rps_history": list(metrics.rps_history),
-                "cpu_history": list(metrics.cpu_history) if hasattr(metrics, 'cpu_history') else [],
-                "ram_history": list(metrics.ram_history) if hasattr(metrics, 'ram_history') else [],
-                "rps_per_minute": list(metrics.rps_per_minute) if hasattr(metrics, 'rps_per_minute') else [],
-                "cpu_per_minute": list(metrics.cpu_per_minute) if hasattr(metrics, 'cpu_per_minute') else [],
-                "ram_per_minute": list(metrics.ram_per_minute) if hasattr(metrics, 'ram_per_minute') else [],
-                "current_cpu": metrics.cpu_history[-1] if hasattr(metrics, 'cpu_history') and metrics.cpu_history else 0,
-                "current_ram": metrics.ram_history[-1] if hasattr(metrics, 'ram_history') and metrics.ram_history else 0,
-                "running_dict_size": getattr(metrics, 'running_dict_size', 0),
-                "uptime_minutes": len(metrics.rps_per_minute) if hasattr(metrics, 'rps_per_minute') else 0,
-                "stalled": stalled,
-                "error_events": metrics.error_events,
-                "last_error": metrics.last_error,
-                "enqueue_rate": rate,
-                "concurrency": concurrency,
-            },
+            _dashboard_ctx(
+                rate=rate,
+                concurrency=concurrency,
+                processes=processes,
+                extra={
+                    "current_rps": current_rps,
+                    "avg_rps": avg_rps,
+                    "current_mhs": current_rps * iters / 1_000_000,
+                    "avg_mhs": avg_rps * iters / 1_000_000,
+                    "total_processed": metrics.processed,
+                    "queue_length": queue_length,
+                    "rps_history": rps_history,
+                    "cpu_history": list(metrics.cpu_history),
+                    "ram_history": list(metrics.ram_history),
+                    "rps_per_minute": list(metrics.rps_per_minute),
+                    "cpu_per_minute": list(metrics.cpu_per_minute),
+                    "ram_per_minute": list(metrics.ram_per_minute),
+                    "current_cpu": metrics.cpu_history[-1] if metrics.cpu_history else 0,
+                    "current_ram": metrics.ram_history[-1] if metrics.ram_history else 0,
+                    "uptime_minutes": len(metrics.rps_per_minute),
+                    "stalled": stalled,
+                    "error_events": metrics.error_events,
+                    "last_error": metrics.last_error,
+                },
+            ),
         )
     except Exception as e:
-        # Если metrics не инициализированы, показываем пустую страницу
         import traceback
         traceback.print_exc()
         return templates.TemplateResponse(
             request,
             "index.html",
-            {
-                "current_rps": 0,
-                "avg_rps": 0,
-                "total_processed": 0,
-                "redis_counter": -1,
-                "queue_length": 0,
-                "rps_history": [],
-                "cpu_history": [],
-                "ram_history": [],
-                "current_cpu": 0,
-                "current_ram": 0,
-                "stalled": False,
-                "error_events": 0,
-                "last_error": f"Ошибка: {str(e)}",
-                "enqueue_rate": rate,
-                "concurrency": concurrency,
-            },
+            _dashboard_ctx(
+                rate=rate,
+                concurrency=concurrency,
+                processes=processes,
+                extra={"last_error": f"Ошибка: {str(e)}"},
+            ),
         )
 
 if __name__ == "__main__":

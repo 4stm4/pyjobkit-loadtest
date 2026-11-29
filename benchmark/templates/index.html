@@ -12,29 +12,19 @@
 </head>
 <body>
   <h1>pyjobkit — нагрузочное тестирование</h1>
+  <p style="color: #8b949e; margin-top: -8px;">
+    Очередь: <strong style="color: #c9d1d9;">{{ queue_label }}</strong>
+    • {{ processes }} процесса × {{ concurrency }} слотов
+    • SHA-256 × {{ hash_iterations }} через {{ hash_via }}, последний digest батча проверяется
+    • KPI ASM: хешрейт SHA-256
+  </p>
 
   <div class="card">
-    <div>Текущий RPS: <span class="big">{{ current_rps|int }}</span></div>
-    <div>Средний RPS (за минуту): <strong>{{ avg_rps|int }}</strong></div>
-    <div>Всего обработано заданий: <strong>{{ total_processed }}</strong>
-      {% if redis_counter >= 0 %}
-        <span style="color: {% if (total_processed - redis_counter)|abs < total_processed // 100 %}#79c879{% else %}#f0883e{% endif %}">
-          (Redis: {{ redis_counter }}, diff: {{ (total_processed - redis_counter)|abs }})
-        </span>
-      {% endif %}
-    </div>
-    {% if debug_incrby_count is defined %}
-    <div style="color: #888; font-size: 12px;">
-      🔧 Debug: INCRBY calls={{ debug_incrby_count }}, total={{ debug_incrby_total }}
-      (expected Redis ≈ {{ debug_incrby_total }})
-    </div>
-    {% endif %}
-    <div>Заданий в очереди (оценка): <strong>{{ queue_length }}</strong></div>
-    {% if running_dict_size is defined and running_dict_size > 0 %}
-    <div style="color: {% if running_dict_size > 500 %}#f0883e{% else %}#79c879{% endif %}">
-      🔍 Memory: _running dict = {{ running_dict_size }}
-    </div>
-    {% endif %}
+    <div>Хешрейт: <span class="big">{{ "%.2f"|format(current_mhs) }}</span> <span style="font-size: 24px; color: #58a6ff;">MH/s</span></div>
+    <div>Средний хешрейт (за минуту): <strong>{{ "%.2f"|format(avg_mhs) }} MH/s</strong></div>
+    <div>Текущий RPS (заданий): <strong>{{ current_rps|int }}</strong> · средний: {{ avg_rps|int }}</div>
+    <div>Всего обработано заданий: <strong>{{ total_processed }}</strong></div>
+    <div>Заданий в очереди: <strong>{{ queue_length }}</strong></div>
     {% if error_events %}
       <div style="color: #f0883e; margin-top: 8px;">
         Ошибок за всё время: {{ error_events }}. Последняя: {{ last_error|default('—') }}
@@ -42,7 +32,7 @@
     {% endif %}
     {% if stalled %}
       <div style="color: #f0883e; margin-top: 8px;">
-        Задания пока не исполняются (RPS=0). Проверьте логи воркера и настройки DSN/базы.
+        Задания пока не исполняются (RPS=0). Проверьте логи воркеров.
       </div>
     {% endif %}
   </div>
@@ -172,6 +162,6 @@
   </div>
   {% endif %}
 
-  <small>Обновляется каждые 2 сек • ENQUEUE_RATE={{ enqueue_rate }}/s • CONCURRENCY={{ concurrency }}</small>
+  <small>Обновляется каждые 2 сек • enqueue {{ enqueue_rate }}/s • unwatched worker (no leases)</small>
 </body>
 </html>

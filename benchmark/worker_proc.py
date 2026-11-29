@@ -9,6 +9,10 @@ def main(credits, counter, concurrency: int) -> None:
     from logger_cfg import setup_logging
 
     setup_logging()
+    if isinstance(credits, tuple):
+        from job_ring import SharedJobRing
+
+        credits = SharedJobRing.attach(credits[0], credits[1])
     asyncio.run(_run(credits, counter, concurrency))
 
 

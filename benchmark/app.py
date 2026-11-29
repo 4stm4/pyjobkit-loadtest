@@ -12,6 +12,7 @@ from memory_db import (
     create_engine,
     create_instrumented_executor,
     CreditBackend,
+    RingBackend,
     SharedCounter,
     SharedCredits,
     set_shared_counter,
@@ -66,35 +67,53 @@ def load_settings() -> Tuple[int, int, int]:
 
 
 async def enqueuer(engine: Engine, rate: int):
-    """Быстрый enqueuer с ограничением размера очереди."""
-    
+    """Keep the packed ring full; sleep only when there is no room."""
+
     default_timeout_s = 3_000
+    backend = engine.backend
+    cap = getattr(getattr(backend, "_ring", None), "cap", None)
+    if cap:
+        batch_size = min(65536, max(1024, cap // 4))
+        while True:
+            try:
+                n = backend.add_jobs(batch_size)
+                metrics.enqueued += n
+                if n < batch_size:
+                    await asyncio.sleep(0.001)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                metrics.error_events += 1
+                metrics.last_error = f"Не удалось поставить задачу: {exc}"
+                await asyncio.sleep(0.1)
+        return
+
     batch_size = max(1, rate // 100)
     interval = batch_size / rate if rate > 0 else 0.01
-    max_queue = rate * 3  # Максимум 3 секунды работы в очереди
-    
+    max_queue = rate * 3
+
     while True:
         try:
-            try:
-                q = engine.backend._queue
-                qsize = q.qsize() if hasattr(q, "qsize") else len(q)
-            except Exception:
-                qsize = metrics.enqueued - metrics.processed
+            q = getattr(backend, "_queue", None)
+            qsize = q.qsize() if q is not None and hasattr(q, "qsize") else (
+                metrics.enqueued - metrics.processed
+            )
             if qsize >= max_queue:
                 await asyncio.sleep(0.001)
                 continue
 
-            backend = engine.backend
+            want = min(batch_size, max_queue - qsize)
             if hasattr(backend, "add_jobs"):
-                n = backend.add_jobs(batch_size)
+                n = backend.add_jobs(want)
             else:
                 n = len(
                     await backend.enqueue_many(
                         [{"kind": "hash", "payload": {}, "timeout_s": default_timeout_s}]
-                        * batch_size
+                        * want
                     )
                 )
             metrics.enqueued += n
+            await asyncio.sleep(interval)
 
         except asyncio.CancelledError:
             raise
@@ -102,9 +121,6 @@ async def enqueuer(engine: Engine, rate: int):
             metrics.error_events += 1
             metrics.last_error = f"Не удалось поставить задачу: {exc}"
             await asyncio.sleep(0.1)
-            continue
-
-        await asyncio.sleep(interval)
 
 async def worker_runner(engine: Engine, concurrency: int):
     """Вспомогательный раннер с оптимизированными настройками."""
@@ -236,19 +252,37 @@ async def start_benchmark(
     import memory_db as _mdb
 
     ctx = mp.get_context("spawn")
-    credits = SharedCredits(ctx)
     counter = SharedCounter(ctx)
     set_shared_counter(counter)
-    backend = CreditBackend(credits)
+    worker_arg: object
+    try:
+        from job_ring import SharedJobRing, available as ring_available
+
+        if not ring_available():
+            raise RuntimeError("libjobring.so missing")
+        ring = SharedJobRing()
+        backend = RingBackend(ring)
+        worker_arg = (ring.name, ring.size)
+        logger.info(
+            "MULTIPROCESS: %s worker processes, packed job ring cap=%s",
+            processes,
+            ring.cap,
+        )
+    except Exception as exc:
+        logger.warning("packed ring unavailable (%s); falling back to credits", exc)
+        credits = SharedCredits(ctx)
+        backend = CreditBackend(credits)
+        worker_arg = credits
+        logger.info("MULTIPROCESS: %s worker processes, shared credits", processes)
     engine = Engine(backend=backend, executors=[])
+    engine._job_ring = locals().get("ring")  # keep SharedMemory alive
     _mdb._global_engine = engine
 
-    logger.info("MULTIPROCESS: %s worker processes, shared credits (no pickle)", processes)
     print(f"⚙️ spawning {processes} worker processes", flush=True)
     for i in range(processes):
         proc = ctx.Process(
             target=worker_proc.main,
-            args=(credits, counter, concurrency),
+            args=(worker_arg, counter, concurrency),
             name=f"pjk-worker-{i}",
             daemon=True,
         )

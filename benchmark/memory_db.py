@@ -240,6 +240,96 @@ class SharedCounter:
         return self.value.value
 
 
+class RingBackend(QueueBackend):
+    """QueueBackend over a packed C job ring in shared memory."""
+
+    def __init__(self, ring) -> None:
+        self._ring = ring
+        self._queue = ring
+
+    def add_jobs(self, n: int) -> int:
+        return self._ring.produce_n(n)
+
+    def claim_packed(self, limit: int) -> int:
+        return self._ring.claim(limit)
+
+    def qsize(self) -> int:
+        return self._ring.qsize()
+
+    async def enqueue(
+        self,
+        *,
+        kind: str,
+        payload: dict,
+        priority: int = 100,
+        scheduled_for: datetime | None = None,
+        max_attempts: int = 3,
+        idempotency_key: str | None = None,
+        timeout_s: int | None = None,
+    ) -> UUID:
+        self._ring.produce_n(1)
+        return UUID(int=1)
+
+    async def enqueue_many(self, jobs: List[dict]) -> List[UUID]:
+        n = self._ring.produce_n(len(jobs))
+        return _EMPTY_IDS if n == 0 else [UUID(int=1)] * n
+
+    async def claim_batch(
+        self, worker_id: UUID, *, limit: int = 1
+    ) -> List[QueueBackend.ClaimedJob]:
+        k = self._ring.claim(limit)
+        return [_CREDIT_ROW] * k if k else []
+
+    async def mark_running(self, job_id: UUID, worker_id: UUID) -> None:
+        return None
+
+    async def succeed(
+        self, job_id: UUID, result: dict, *, expected_version: int | None = None
+    ) -> None:
+        return None
+
+    async def fail(
+        self, job_id: UUID, reason: dict, *, expected_version: int | None = None
+    ) -> None:
+        return None
+
+    async def timeout(
+        self, job_id: UUID, *, expected_version: int | None = None
+    ) -> None:
+        return None
+
+    async def retry(self, job_id: UUID, *, delay: float) -> None:
+        self._ring.produce_n(1)
+
+    async def cancel(self, job_id: UUID) -> None:
+        return None
+
+    async def get(self, job_id: UUID) -> dict:
+        raise KeyError(job_id)
+
+    async def is_cancelled(self, job_id: UUID) -> bool:
+        return False
+
+    async def extend_lease(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        ttl_s: int,
+        *,
+        expected_version: int | None = None,
+    ) -> None:
+        return None
+
+    async def reap_expired(self) -> int:
+        return 0
+
+    async def queue_depth(self) -> int:
+        return self._ring.qsize()
+
+    async def check_connection(self) -> None:
+        return None
+
+
 class CreditBackend(QueueBackend):
     """QueueBackend over SharedCredits — no IPC payload, no pickle."""
 
@@ -325,14 +415,22 @@ def set_shared_counter(counter: SharedCounter | None) -> None:
     _shared_counter = counter
 
 
-async def create_worker_engine(credits: SharedCredits, counter: SharedCounter | None = None):
-    """Engine for a child worker process sharing credits + processed counter."""
+async def create_worker_engine(credits, counter: SharedCounter | None = None):
+    """Engine for a child worker process sharing credits/ring + counter."""
     set_shared_counter(counter)
     dsn = os.getenv("DSN", "memory://")
-    backend = CreditBackend(credits)
+    if hasattr(credits, "claim") and hasattr(credits, "produce_n"):
+        backend = RingBackend(credits)
+        label = "packed-ring"
+    else:
+        backend = CreditBackend(credits)
+        label = "credits"
     use_redis = dsn.startswith("redis://")
     executor = HashExecutor(use_redis=use_redis)
-    print(f"⚙️ worker pid={os.getpid()} HashExecutor redis={use_redis}", flush=True)
+    print(
+        f"⚙️ worker pid={os.getpid()} HashExecutor redis={use_redis} queue={label}",
+        flush=True,
+    )
     return Engine(backend=backend, executors=[executor])
 
 
@@ -403,10 +501,35 @@ class HashExecutor(Executor):
         self._iterations = int(os.getenv("HASH_ITERATIONS", "100"))
         
         self._expected = compute_work("benchmark", self._iterations)
+        self._expected_raw = bytes.fromhex(self._expected)
         self._ok = {"returncode": 0, "stdout": self._expected[:16], "stderr": ""}
         native = "ARM SHA256H" if _get_native_hash_n() is not None else "hashlib"
         print(f"🔨 HashExecutor SHA256 x{self._iterations} via {native}", flush=True)
-        
+        self._payload = b"benchmark"
+
+    def run_n(self, n: int) -> None:
+        """Native batch: SHA-256 × iterations per job, last digest checked."""
+
+        if n <= 0:
+            return
+        try:
+            from sha256_native import hash_n_repeat
+
+            digest = hash_n_repeat(self._payload, n, self._iterations)
+        except Exception:
+            digest = None
+            for _ in range(n):
+                digest = bytes.fromhex(compute_work("benchmark", self._iterations))
+        if digest != self._expected_raw:
+            raise RuntimeError("hash mismatch")
+        self._metrics.processed += n
+        self._batch_count += n
+        if self._batch_count >= self._batch_size:
+            flushed = self._batch_count
+            self._batch_count = 0
+            if _shared_counter is not None:
+                _shared_counter.add(flushed)
+
     async def _get_redis(self) -> aioredis.Redis:
         if self._redis is None:
             self._redis = await get_redis()
