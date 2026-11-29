@@ -16,13 +16,11 @@
     Очередь: <strong style="color: #c9d1d9;">{{ queue_label }}</strong>
     • {{ processes }} процесса × {{ concurrency }} слотов
     • SHA-256 × {{ hash_iterations }} через {{ hash_via }}, последний digest батча проверяется
-    • KPI ASM: хешрейт SHA-256
   </p>
 
   <div class="card">
-    <div>Хешрейт: <span class="big">{{ "%.2f"|format(current_mhs) }}</span> <span style="font-size: 24px; color: #58a6ff;">MH/s</span></div>
-    <div>Средний хешрейт (за минуту): <strong>{{ "%.2f"|format(avg_mhs) }} MH/s</strong></div>
-    <div>Текущий RPS (заданий): <strong>{{ current_rps|int }}</strong> · средний: {{ avg_rps|int }}</div>
+    <div>Текущий RPS: <span class="big">{{ current_rps|int }}</span></div>
+    <div>Средний RPS (за минуту): <strong>{{ avg_rps|int }}</strong></div>
     <div>Всего обработано заданий: <strong>{{ total_processed }}</strong></div>
     <div>Заданий в очереди: <strong>{{ queue_length }}</strong></div>
     {% if error_events %}

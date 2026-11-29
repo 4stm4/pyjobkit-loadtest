@@ -12,7 +12,6 @@ from memory_db import (
     create_engine,
     create_instrumented_executor,
     CreditBackend,
-    RingBackend,
     SharedCounter,
     SharedCredits,
     set_shared_counter,
@@ -67,7 +66,7 @@ def load_settings() -> Tuple[int, int, int]:
 
 
 async def enqueuer(engine: Engine, rate: int):
-    """Keep the packed ring full; sleep only when there is no room."""
+    """Fill the queue up to a few seconds of work."""
 
     default_timeout_s = 3_000
     backend = engine.backend
@@ -254,28 +253,11 @@ async def start_benchmark(
     ctx = mp.get_context("spawn")
     counter = SharedCounter(ctx)
     set_shared_counter(counter)
-    worker_arg: object
-    try:
-        from job_ring import SharedJobRing, available as ring_available
-
-        if not ring_available():
-            raise RuntimeError("libjobring.so missing")
-        ring = SharedJobRing()
-        backend = RingBackend(ring)
-        worker_arg = (ring.name, ring.size)
-        logger.info(
-            "MULTIPROCESS: %s worker processes, packed job ring cap=%s",
-            processes,
-            ring.cap,
-        )
-    except Exception as exc:
-        logger.warning("packed ring unavailable (%s); falling back to credits", exc)
-        credits = SharedCredits(ctx)
-        backend = CreditBackend(credits)
-        worker_arg = credits
-        logger.info("MULTIPROCESS: %s worker processes, shared credits", processes)
+    credits = SharedCredits(ctx)
+    backend = CreditBackend(credits)
+    worker_arg = credits
+    logger.info("MULTIPROCESS: %s worker processes, shared credits", processes)
     engine = Engine(backend=backend, executors=[])
-    engine._job_ring = locals().get("ring")  # keep SharedMemory alive
     _mdb._global_engine = engine
 
     print(f"⚙️ spawning {processes} worker processes", flush=True)

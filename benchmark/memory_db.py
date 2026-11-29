@@ -507,29 +507,6 @@ class HashExecutor(Executor):
         print(f"🔨 HashExecutor SHA256 x{self._iterations} via {native}", flush=True)
         self._payload = b"benchmark"
 
-    def run_n(self, n: int) -> None:
-        """Native batch: SHA-256 × iterations per job, last digest checked."""
-
-        if n <= 0:
-            return
-        try:
-            from sha256_native import hash_n_repeat
-
-            digest = hash_n_repeat(self._payload, n, self._iterations)
-        except Exception:
-            digest = None
-            for _ in range(n):
-                digest = bytes.fromhex(compute_work("benchmark", self._iterations))
-        if digest != self._expected_raw:
-            raise RuntimeError("hash mismatch")
-        self._metrics.processed += n
-        self._batch_count += n
-        if self._batch_count >= self._batch_size:
-            flushed = self._batch_count
-            self._batch_count = 0
-            if _shared_counter is not None:
-                _shared_counter.add(flushed)
-
     async def _get_redis(self) -> aioredis.Redis:
         if self._redis is None:
             self._redis = await get_redis()

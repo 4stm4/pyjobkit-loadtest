@@ -125,8 +125,6 @@ def _dashboard_ctx(
         "hash_iterations": int(os.getenv("HASH_ITERATIONS", "10")),
         "hash_via": _hash_via(),
         "queue_label": _queue_label(),
-        "current_mhs": 0.0,
-        "avg_mhs": 0.0,
     }
     ctx.update(extra)
     return ctx
@@ -146,7 +144,6 @@ async def dashboard(request: Request):
         rps_history = list(metrics.rps_history)
         current_rps = rps_history[-1] if rps_history else 0
         avg_rps = sum(rps_history) / len(rps_history) if rps_history else 0
-        iters = int(os.getenv("HASH_ITERATIONS", "10"))
         return templates.TemplateResponse(
             request,
             "index.html",
@@ -157,8 +154,6 @@ async def dashboard(request: Request):
                 extra={
                     "current_rps": current_rps,
                     "avg_rps": avg_rps,
-                    "current_mhs": current_rps * iters / 1_000_000,
-                    "avg_mhs": avg_rps * iters / 1_000_000,
                     "total_processed": metrics.processed,
                     "queue_length": queue_length,
                     "rps_history": rps_history,

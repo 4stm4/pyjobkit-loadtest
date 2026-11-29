@@ -16,8 +16,8 @@ services:
       - redis
     environment:
       - DSN=redis://redis:6379/0
-      - ENQUEUE_RATE=5000000
-      - CONCURRENCY=2
+      - ENQUEUE_RATE=500000
+      - CONCURRENCY=16
       - HASH_ITERATIONS=10
       - WORKER_PROCESSES=4
     ports:
