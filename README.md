@@ -1,32 +1,31 @@
 # pyjobkit-loadtest
 
-Load testing benchmark for [pyjobkit](https://github.com/4stm4/pyjobkit) with real-time web dashboard.
+Load testing benchmark for [pyjobkit](https://github.com/4stm4/pyjobkit)
+with a live web dashboard.
+
+Measured on a **Raspberry Pi 5** (4× Cortex-A76): **~270–310k jobs/s**
+at 100% CPU, ~87 MB RAM, SHA-256 × 10 per job.
 
 ## Features
 
-- 📊 **Web dashboard** with RPS, CPU, and RAM charts
-- 🚀 **High performance** — up to 6000+ RPS with FastQueueBackend
-- 🔨 **Real workload** — SHA256 hashing with verifiable results
-- 🔴 **Redis integration** — task counter persistence
-- 📈 **Resource monitoring** — real-time CPU and RAM tracking
+- Live dashboard: RPS, CPU, RAM
+- Multiprocess workers (GIL bypass) over shared-memory credits
+- SHA-256 workload with a verifiable digest
+- Optional ARM SHA-256 hardware (`SHA256H` / `H2` / `SU0` / `SU1`)
+- Redis used only as a batched counter, not as the queue
 
 ## What We Measure
 
-Each task performs **real CPU-bound work**:
+Each job hashes the string `benchmark` `HASH_ITERATIONS` times
+(SHA-256). The digest is checked against a precomputed expected value.
 
-```python
-def compute_work(data: str, iterations: int) -> str:
-    result = data.encode()
-    for _ in range(iterations):
-        result = hashlib.sha256(result).digest()
-    return result.hex()
-```
+On Cortex-A76 the loop runs in `benchmark/native/sha256_arm.c`
+(`libsha256_hw.so`) so Python crosses into C once per job. Fallback is
+`hashlib` (OpenSSL, also hardware SHA on this chip).
 
-- **Deterministic** — same input always produces same output
-- **Verifiable** — hash is checked after each task
-- **Configurable** — adjust `HASH_ITERATIONS` for heavier workload
-
-This is NOT a no-op benchmark. Every RPS represents actual SHA256 computations.
+This is not a no-op benchmark. It is also not a SQL/Redis broker
+benchmark: the queue is in-process credits, and the worker runs
+pyjobkit's unwatched path (`watch_leases=False`, `cancel_poll_s=0`).
 
 ## Quick Start
 
@@ -38,6 +37,16 @@ docker compose up --build
 
 Open the dashboard: [http://localhost:8888](http://localhost:8888)
 
+On a Raspberry Pi, compile the ARM SHA library on the host first:
+
+```bash
+gcc -shared -fPIC -O3 -march=armv8-a+crypto \
+  -o benchmark/native/libsha256_hw.so benchmark/native/sha256_arm.c
+```
+
+The compose file mounts `./benchmark` into the container, so the `.so`
+is picked up automatically.
+
 ### Locally
 
 1. Install dependencies:
@@ -46,7 +55,7 @@ Open the dashboard: [http://localhost:8888](http://localhost:8888)
 cd pyjobkit-loadtest
 python3 -m venv venv
 source venv/bin/activate
-pip install fastapi uvicorn psutil redis pyjobkit jinja2
+pip install fastapi uvicorn psutil redis "pyjobkit==1.0.0b2" jinja2
 ```
 
 2. Start Redis:
@@ -59,7 +68,8 @@ docker run -d -p 6379:6379 redis:7-alpine
 
 ```bash
 cd benchmark
-DSN=redis://localhost:6379/0 ENQUEUE_RATE=10000 CONCURRENCY=64 HASH_ITERATIONS=100 python web.py
+DSN=redis://localhost:6379/0 ENQUEUE_RATE=500000 CONCURRENCY=16 \
+  HASH_ITERATIONS=10 WORKER_PROCESSES=4 python web.py
 ```
 
 4. Open [http://localhost:8888](http://localhost:8888)
@@ -68,42 +78,63 @@ DSN=redis://localhost:6379/0 ENQUEUE_RATE=10000 CONCURRENCY=64 HASH_ITERATIONS=1
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DSN` | `redis://localhost:6379/0` | Redis URL for counter persistence |
-| `ENQUEUE_RATE` | `10000` | Task enqueue rate per second |
-| `CONCURRENCY` | `64` | Number of parallel workers |
-| `HASH_ITERATIONS` | `100` | SHA256 iterations per task (CPU load) |
+| `DSN` | `redis://localhost:6379/0` | Redis URL for the counter |
+| `ENQUEUE_RATE` | `500000` | Target enqueue rate per second |
+| `CONCURRENCY` | `16` | Async slots per worker process |
+| `WORKER_PROCESSES` | CPU count | Worker processes (bypasses the GIL) |
+| `HASH_ITERATIONS` | `10` | SHA-256 iterations per job |
 
-> **Note:** Redis is used only for the task counter (`INCRBY`). Tasks are processed in memory via `FastQueueBackend`.
+> Redis is only `INCRBY` / `SET` for the processed counter. Jobs live
+> in shared-memory credits (`CreditBackend`), not in Redis lists.
 
 ## Architecture
 
 ```
-┌─────────────┐    ┌─────────────┐    ┌─────────────┐
-│  Enqueuer   │───▶│ MemoryQueue │───▶│   Worker    │
-│ (rate/sec)  │    │  (pyjobkit) │    │(concurrency)│
-└─────────────┘    └─────────────┘    └──────┬──────┘
-                                             │
-                                             ▼
-                                      ┌─────────────┐
-                                      │    Redis    │
-                                      │ (INCR/100)  │
-                                      └─────────────┘
+┌─────────────┐    ┌──────────────┐    ┌──────────────────┐
+│  Enqueuer   │───▶│ SharedCredits│───▶│ 4 × Worker procs │
+│ (rate/sec)  │    │ (no pickle)  │    │ slot pool × 16   │
+└─────────────┘    └──────────────┘    └────────┬─────────┘
+                                                │
+                                                ▼
+                                         ┌─────────────┐
+                                         │    Redis    │
+                                         │ (counter)   │
+                                         └─────────────┘
 ```
 
-- **FastQueueBackend** — asyncio.Queue with O(1) operations (10x faster than MemoryBackend)
-- **HashExecutor** — real CPU work with SHA256 hashing
-- **Metrics** — RPS, CPU%, RAM collection in deque (60 seconds)
+- **CreditBackend** — atomic take/add in shared memory; no per-job pickle
+- **Unwatched Worker** — `max_concurrency` long-lived slots, no lease Task
+- **HashExecutor** — SHA-256 × N, ARM crypto `.so` when present
+- **Metrics** — RPS / CPU / RAM, 60-second and per-minute history
 
 ## Performance
 
-Results on Mac Mini M1, 8 cores (CONCURRENCY=64, ENQUEUE_RATE=10000):
+Raspberry Pi 5, 4 cores, `CONCURRENCY=16`, `WORKER_PROCESSES=4`,
+`HASH_ITERATIONS=10`, pyjobkit unwatched worker:
 
-| HASH_ITERATIONS | RPS | CPU | Description |
-|-----------------|-----|-----|-------------|
-| 1 | ~5,400 | ~40% | Minimal workload |
-| 10 | ~4,600 | ~60% | Light workload |
-| 100 | ~3,500 | ~92% | Standard workload |
-| 1000 | ~800 | ~95% | Heavy workload |
+| Stage | avg RPS | Notes |
+|-------|---------|--------|
+| hashlib only, 4 processes, shared counter | ~56–60k | OpenSSL already uses HW SHA |
+| ARM `SHA256H` loop (one FFI / job) | ~64k | Same hardware, less Python |
+| Slot pool + no `mark_running` / dict copies | **~270–310k** | Remaining cost is CPython per job |
+
+CPU sits at 100% of the board; RSS ~87 MB.
+
+Published Redis no-op benches on a MacBook Pro M2 Pro
+([Steven Yue](https://stevenyue.com/blogs/exploring-python-task-queue-libraries-with-load-test)):
+Dramatiq ~4.9k/s, Celery ~1.7k/s, RQ ~0.4k/s. Different machine,
+different broker — see
+[pyjobkit comparison](https://github.com/4stm4/pyjobkit/blob/main/docs/comparison.md).
+
+Older Mac Mini M1 numbers (single process, FastQueueBackend) are kept
+only as a historical snapshot:
+
+| HASH_ITERATIONS | RPS | CPU |
+|-----------------|-----|-----|
+| 1 | ~5,400 | ~40% |
+| 10 | ~4,600 | ~60% |
+| 100 | ~3,500 | ~92% |
+| 1000 | ~800 | ~95% |
 
 ## Screenshot
 
@@ -111,6 +142,12 @@ Results on Mac Mini M1, 8 cores (CONCURRENCY=64, ENQUEUE_RATE=10000):
 
 ## Requirements
 
-- Python 3.11+
-- pyjobkit 0.2.0
-- Redis 7+ (optional)
+- Python 3.13+
+- pyjobkit 1.0.0b2 (local checkout via compose, or the PyPI wheel)
+- Redis 7+ (optional; counter only)
+- `gcc` with `-march=armv8-a+crypto` for the ARM SHA `.so`
+
+`docker compose up --build` mounts this repo and the sibling `../pyjobkit`
+tree so the benchmark runs against the local checkout. To pin the
+published wheel instead, drop the `/pyjobkit` volume and install
+`pyjobkit==1.0.0b2` from PyPI.

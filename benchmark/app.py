@@ -1,13 +1,21 @@
 import asyncio
 import os
 import time
+import multiprocessing as mp
 import psutil
 from collections import deque
 from typing import Iterable, Tuple
 
 from pyjobkit import Engine, Worker
 from logger_cfg import logger, setup_logging
-from memory_db import create_engine, create_instrumented_executor
+from memory_db import (
+    create_engine,
+    create_instrumented_executor,
+    CreditBackend,
+    SharedCounter,
+    SharedCredits,
+    set_shared_counter,
+)
 
 # Настраиваем логирование для чистого вывода
 setup_logging()
@@ -40,19 +48,21 @@ class Metrics:
 metrics = Metrics()
 
 
-def load_settings() -> Tuple[int, int]:
+def load_settings() -> Tuple[int, int, int]:
     """Read configuration from the environment with safe defaults."""
 
     rate = int(os.getenv("ENQUEUE_RATE", "200"))
     concurrency = int(os.getenv("CONCURRENCY", "8"))
+    processes = int(os.getenv("WORKER_PROCESSES", "0")) or (os.cpu_count() or 1)
 
     logger.info(
-        "Запускаем с memory backend, скорость постановки=%s/с, воркеров=%s",
+        "Запускаем memory backend, enqueue=%s/s, concurrency=%s, processes=%s",
         rate,
         concurrency,
+        processes,
     )
 
-    return rate, concurrency
+    return rate, concurrency, processes
 
 
 async def enqueuer(engine: Engine, rate: int):
@@ -65,20 +75,26 @@ async def enqueuer(engine: Engine, rate: int):
     
     while True:
         try:
-            # Проверяем размер очереди
-            queue_size = metrics.enqueued - metrics.processed
-            if queue_size >= max_queue:
-                await asyncio.sleep(0.01)  # Небольшая пауза
+            try:
+                q = engine.backend._queue
+                qsize = q.qsize() if hasattr(q, "qsize") else len(q)
+            except Exception:
+                qsize = metrics.enqueued - metrics.processed
+            if qsize >= max_queue:
+                await asyncio.sleep(0.001)
                 continue
-            
-            # Ставим пачку задач
-            for _ in range(batch_size):
-                await engine.enqueue(
-                    kind="subprocess",
-                    payload={"cmd": ["echo", "."]},
-                    timeout_s=default_timeout_s,
+
+            backend = engine.backend
+            if hasattr(backend, "add_jobs"):
+                n = backend.add_jobs(batch_size)
+            else:
+                n = len(
+                    await backend.enqueue_many(
+                        [{"kind": "hash", "payload": {}, "timeout_s": default_timeout_s}]
+                        * batch_size
+                    )
                 )
-                metrics.enqueued += 1
+            metrics.enqueued += n
 
         except asyncio.CancelledError:
             raise
@@ -97,16 +113,23 @@ async def worker_runner(engine: Engine, concurrency: int):
     # - batch=32: берём по 32 задачи за раз
     # - poll_interval=0.01: минимальная задержка между polls
     # - lease_ttl=300: длинный lease чтобы не тратить время на extend
-    worker = Worker(
-        engine, 
-        max_concurrency=concurrency,
-        batch=min(concurrency, 32),  # Берём пачками
-        poll_interval=0.01,  # Быстрый polling
-        lease_ttl=300,  # Длинный lease - не тратим время на продление
-    )
-    logger.info("Запускаем воркер с concurrency=%s, batch=%s", concurrency, worker.batch)
-    
     while True:
+        # Worker.run is single-shot on pyjobkit 1.0+; create a fresh
+        # instance after a crash or unexpected return.
+        worker = Worker(
+            engine,
+            max_concurrency=concurrency,
+            batch=concurrency,
+            poll_interval=0.001,
+            lease_ttl=300,
+            watch_leases=False,
+            cancel_poll_s=0,
+        )
+        logger.info(
+            "Запускаем воркер с concurrency=%s, batch=%s",
+            concurrency,
+            worker.batch,
+        )
         try:
             await worker.run()
         except asyncio.CancelledError:
@@ -125,6 +148,21 @@ async def metrics_updater():
     while True:
         await asyncio.sleep(1.0)
         now = time.time()
+        try:
+            from memory_db import _shared_counter, get_redis
+            dsn = os.getenv("DSN", "")
+            if _shared_counter is not None:
+                metrics.processed = _shared_counter.get()
+                if dsn.startswith("redis://"):
+                    redis = await get_redis()
+                    await redis.set("pyjobkit:processed", metrics.processed)
+            elif dsn.startswith("redis://"):
+                redis = await get_redis()
+                val = await redis.get("pyjobkit:processed")
+                if val is not None:
+                    metrics.processed = int(val)
+        except Exception:
+            pass
         delta = metrics.processed - metrics.last_processed
         elapsed = now - metrics.last_time
         
@@ -161,12 +199,13 @@ async def metrics_updater():
         # Memory profiling: размер _running dict
         try:
             from memory_db import _global_engine
-            if _global_engine and hasattr(_global_engine, '_backend'):
-                backend = _global_engine._backend
+            if _global_engine and hasattr(_global_engine, 'backend'):
+                backend = _global_engine.backend
                 if hasattr(backend, '_running'):
                     metrics.running_dict_size = len(backend._running)
                 if hasattr(backend, '_queue'):
-                    metrics.queue_size = backend._queue.qsize()
+                    q = backend._queue
+                    metrics.queue_size = q.qsize() if hasattr(q, "qsize") else len(q)
         except:
             pass
         
@@ -175,7 +214,7 @@ async def metrics_updater():
 
 
 async def start_benchmark(
-    rate: int, concurrency: int
+    rate: int, concurrency: int, processes: int = 1
 ) -> Tuple[Engine, Iterable[asyncio.Task]]:
     metrics.start_time = time.time()
     metrics.last_time = metrics.start_time
@@ -183,16 +222,43 @@ async def start_benchmark(
     metrics.error_events = 0
     metrics.last_error = None
 
-    logger.info("Создаем in-memory SQLite backend и запускаем движок")
-    
-    engine = await create_engine()
+    if processes <= 1:
+        logger.info("Один процесс: FastQueueBackend")
+        engine = await create_engine()
+        tasks = (
+            asyncio.create_task(enqueuer(engine, rate)),
+            asyncio.create_task(worker_runner(engine, concurrency)),
+            asyncio.create_task(metrics_updater()),
+        )
+        return engine, tasks
+
+    import worker_proc
+    import memory_db as _mdb
+
+    ctx = mp.get_context("spawn")
+    credits = SharedCredits(ctx)
+    counter = SharedCounter(ctx)
+    set_shared_counter(counter)
+    backend = CreditBackend(credits)
+    engine = Engine(backend=backend, executors=[])
+    _mdb._global_engine = engine
+
+    logger.info("MULTIPROCESS: %s worker processes, shared credits (no pickle)", processes)
+    print(f"⚙️ spawning {processes} worker processes", flush=True)
+    for i in range(processes):
+        proc = ctx.Process(
+            target=worker_proc.main,
+            args=(credits, counter, concurrency),
+            name=f"pjk-worker-{i}",
+            daemon=True,
+        )
+        proc.start()
+        print(f"⚙️ spawned {proc.name} pid={proc.pid}", flush=True)
 
     tasks = (
         asyncio.create_task(enqueuer(engine, rate)),
-        asyncio.create_task(worker_runner(engine, concurrency)),
         asyncio.create_task(metrics_updater()),
     )
-
     return engine, tasks
 
 
@@ -203,6 +269,6 @@ async def stop_tasks(tasks: Iterable[asyncio.Task]):
 
 
 async def main():
-    rate, concurrency = load_settings()
-    _engine, tasks = await start_benchmark(rate, concurrency)
+    rate, concurrency, processes = load_settings()
+    _engine, tasks = await start_benchmark(rate, concurrency, processes)
     await asyncio.gather(*tasks)

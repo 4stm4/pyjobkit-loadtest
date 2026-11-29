@@ -91,7 +91,7 @@
       {% set max_rps = rps_per_minute|max if rps_per_minute else 1 %}
       {% set first_rps = rps_per_minute[0] if rps_per_minute else 0 %}
       {% for r in rps_per_minute %}
-        {% set height = (r / max_rps * 40)|int + 5 %}
+        {% set height = (r / (max_rps or 1) * 40)|int + 5 %}
         {% set degradation = ((first_rps - r) / first_rps * 100)|int if first_rps > 0 else 0 %}
         <span style="display: inline-block; width: 8px; height: {{ height }}px; margin: 1px; vertical-align: bottom;
           background: {% if degradation > 20 %}#f85149{% elif degradation > 10 %}#f0883e{% else %}#79c879{% endif %};"

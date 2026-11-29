@@ -46,7 +46,7 @@ async def init_benchmark():
     global benchmark_task, engine
     
     if benchmark_task is None:
-        rate, concurrency = load_settings()
+        rate, concurrency, processes = load_settings()
         
         # Сбрасываем Redis счётчик при старте (если используется Redis)
         dsn = os.getenv('DSN', '')
@@ -59,7 +59,7 @@ async def init_benchmark():
                 logger.warning(f"Не удалось сбросить Redis счётчик: {e}")
         
         try:
-            engine, tasks = await start_benchmark(rate, concurrency)
+            engine, tasks = await start_benchmark(rate, concurrency, processes)
             # Создаем единую фоновую задачу
             benchmark_task = asyncio.gather(*tasks, return_exceptions=True)
             logger.info("Benchmark запущен успешно")
@@ -85,7 +85,7 @@ app = FastAPI(title="pyjobkit Load Test Dashboard", lifespan=lifespan)
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard(request: Request):
-    rate, concurrency = load_settings()
+    rate, concurrency, _processes = load_settings()
     try:
         queue_length = max(metrics.enqueued - metrics.processed, 0)
         runtime_s = time.time() - metrics.start_time
@@ -100,9 +100,9 @@ async def dashboard(request: Request):
         debug_incrby_total = memory_db._debug_incrby_total
         
         return templates.TemplateResponse(
+            request,
             "index.html",
             {
-                "request": request,
                 "current_rps": metrics.rps_history[-1] if metrics.rps_history else 0,
                 "avg_rps": sum(metrics.rps_history) / len(metrics.rps_history)
                 if metrics.rps_history
@@ -134,9 +134,9 @@ async def dashboard(request: Request):
         import traceback
         traceback.print_exc()
         return templates.TemplateResponse(
+            request,
             "index.html",
             {
-                "request": request,
                 "current_rps": 0,
                 "avg_rps": 0,
                 "total_processed": 0,

@@ -16,15 +16,17 @@ services:
       - redis
     environment:
       - DSN=redis://redis:6379/0
-      - ENQUEUE_RATE=10000
-      - CONCURRENCY=64
+      - ENQUEUE_RATE=500000
+      - CONCURRENCY=16
       - HASH_ITERATIONS=10
+      - WORKER_PROCESSES=4
     ports:
       - "8888:8888"
+    volumes:
+      - ./benchmark:/app
+      - ../pyjobkit:/pyjobkit:ro
     command: >-
-      sh -c "apt-get update && apt-get install -y --no-install-recommends git
-      && git clone --depth 1 https://github.com/4stm4/pyjobkit-loadtest /app
-      && pip install --no-cache-dir -r /app/benchmark/requirements.txt
-      && cd /app/benchmark
+      sh -c "rm -rf /tmp/pyjobkit && cp -a /pyjobkit /tmp/pyjobkit
+      && pip install --no-cache-dir --force-reinstall /tmp/pyjobkit fastapi 'uvicorn[standard]' jinja2 psutil 'redis[hiredis]'
       && python web.py"
     restart: unless-stopped

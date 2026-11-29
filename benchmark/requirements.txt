@@ -1,4 +1,4 @@
-pyjobkit==0.2.0
+pyjobkit==1.0.0b2
 fastapi
 uvicorn[standard]
 jinja2
