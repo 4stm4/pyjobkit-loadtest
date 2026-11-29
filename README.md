@@ -12,7 +12,6 @@ at 100% CPU, ~87 MB RAM, SHA-256 × 10 per job.
 - Multiprocess workers (GIL bypass) over shared-memory credits
 - SHA-256 workload with a verifiable digest
 - Optional ARM SHA-256 hardware (`SHA256H` / `H2` / `SU0` / `SU1`)
-- Packed in-process job ring and dual-issue SHA256H on Raspberry Pi 5
 - Redis used only as a batched counter, not as the queue
 
 ## What We Measure
@@ -21,8 +20,9 @@ Each job hashes the string `benchmark` `HASH_ITERATIONS` times
 (SHA-256). The digest is checked against a precomputed expected value.
 
 On Cortex-A76 the loop runs in `benchmark/native/sha256_arm.c`
-(`libsha256_hw.so`) so Python crosses into C once per job. Fallback is
-`hashlib` (OpenSSL, also hardware SHA on this chip).
+(`libsha256_hw.so`) so Python crosses into C once per job. The digest
+is checked after every job. Fallback is `hashlib` (OpenSSL, also
+hardware SHA on this chip).
 
 This is not a no-op benchmark. It is also not a SQL/Redis broker
 benchmark: the queue is in-process credits, and the worker runs
@@ -42,8 +42,7 @@ On a Raspberry Pi, compile the ARM SHA library on the host first:
 
 ```bash
 gcc -shared -fPIC -O3 -march=armv8-a+crypto \
-  -o benchmark/native/libsha256_hw.so \
-  benchmark/native/sha256_arm.c benchmark/native/sha256_x2.c
+  -o benchmark/native/libsha256_hw.so benchmark/native/sha256_arm.c
 ```
 
 The compose file mounts `./benchmark` into the container, so the `.so`
